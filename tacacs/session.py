@@ -20,6 +20,7 @@ Three readings are this module's and are listed in ROADMAP.md as rows:
 
 from __future__ import annotations
 
+import collections
 import enum
 from dataclasses import dataclass, field
 
@@ -27,6 +28,7 @@ from .body import AcctStatus, AuthenStatus, AuthorStatus
 from .header import Header, PacketType
 
 __all__ = [
+    "MAX_ACTIVE_SESSIONS",
     "MAX_SEQ",
     "Connection",
     "ReplyKind",
@@ -41,6 +43,12 @@ MAX_SEQ = 255
 
 _COMPLETED_REMEMBERED = 1024
 """How many finished session ids a connection remembers to refuse reuse. A bound, not an RFC number."""
+
+MAX_ACTIVE_SESSIONS = 64
+"""Default for how many sessions one connection may have open at once. Library policy: RFC 8907 sec. 4.3
+lets a client multiplex sessions on a Single Connection Mode connection and names no number. An open
+session costs about 181 bytes here (measured 2026-11-14, 100,000 sessions in 18.1 MB) plus whatever a
+server keeps per session, so the cap bounds what a peer that never completes a session can hold."""
 
 
 class SessionError(ValueError):
@@ -156,12 +164,22 @@ class Connection:
     a reply has been decoded (``classify_reply``), and read ``single_connect``, ``accepting`` and
     ``must_close``. It holds no timer: closing an idle single-connection socket "after a specific
     period of inactivity" (sec. 4.3 para 7) is the caller's.
+
+    Only sessions still open are held (``active``); a finished session is dropped and its id kept in a
+    bounded memory of the last 1024, so a connection that carries a million sessions stays small.
+    More than ``max_active_sessions`` open at once is a ``SessionError`` (policy, see
+    ``MAX_ACTIVE_SESSIONS``).
     """
 
-    def __init__(self, *, client: bool) -> None:
+    def __init__(self, *, client: bool, max_active_sessions: int = MAX_ACTIVE_SESSIONS) -> None:
+        if max_active_sessions < 1:
+            raise ValueError("max_active_sessions must be at least 1")
         self.client = client
+        self.max_active_sessions = max_active_sessions
         self._sessions: dict[int, _Session] = {}
-        self._finished: list[int] = []
+        self._finished: collections.deque[int] = collections.deque(maxlen=_COMPLETED_REMEMBERED)
+        self._finished_ids: set[int] = set()
+        self._started = False
         self._first_client_flag: bool | None = None
         self.single_connect: bool | None = None
         """``None`` until the first two packets have been seen, then whether the mode holds."""
@@ -177,7 +195,7 @@ class Connection:
 
     @property
     def active(self) -> int:
-        return sum(1 for s in self._sessions.values() if not s.complete)
+        return len(self._sessions)
 
     @property
     def must_close(self) -> bool:
@@ -192,7 +210,7 @@ class Connection:
         """Whether a client may start another session on this connection right now."""
         if not self.accepting or self.must_close:
             return False
-        if not self._sessions:
+        if not self._started:
             return True
         return self.single_connect is True
 
@@ -200,16 +218,27 @@ class Connection:
         found = self._sessions.get(session_id)
         if found is not None:
             return found
+        finished = session_id in self._finished_ids
         if not creating:
+            if finished:
+                raise SessionError(f"a packet arrived for a completed session {session_id:#010x}")
             raise SessionError(f"packet for unknown session {session_id:#010x}")
-        if session_id in self._finished:
-            raise SessionError(f"session id {session_id:#010x} was already used on this connection")
+        if finished:
+            raise SessionError(
+                f"session id {session_id:#010x} was already used on this connection: "
+                "that session is completed"
+            )
         if not self.accepting:
             raise SessionError("this connection accepts no new sessions (sec. 4.4)")
-        if self._sessions and self.single_connect is not True:
+        if self._started and self.single_connect is not True:
             raise SessionError("a second session needs Single Connection Mode (sec. 4.3)")
+        if len(self._sessions) >= self.max_active_sessions:
+            raise SessionError(
+                f"too many sessions open at once on this connection (limit {self.max_active_sessions})"
+            )
         session = _Session(Sequencer(client=self.client))
         self._sessions[session_id] = session
+        self._started = True
         return session
 
     def _note_flags(self, header: Header, *, from_client: bool) -> None:
@@ -250,8 +279,11 @@ class Connection:
             raise SessionError("a reply that asks for more input does not complete a session")
         session = self._session(session_id, creating=False)
         session.complete = True
+        del self._sessions[session_id]
+        if len(self._finished) == self._finished.maxlen:
+            self._finished_ids.discard(self._finished[0])
         self._finished.append(session_id)
-        del self._finished[:-_COMPLETED_REMEMBERED]
+        self._finished_ids.add(session_id)
         if connection_error and self.single_connect:
             self.accepting = False
             self._poisoned = True

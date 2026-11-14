@@ -18,6 +18,7 @@ least 32 characters are accepted.
 from __future__ import annotations
 
 import asyncio
+import hmac
 import ipaddress
 import logging
 import ssl
@@ -42,9 +43,11 @@ from .body import (
 from .header import FLAG_SINGLE_CONNECT, FLAG_UNENCRYPTED, Header, HeaderError, PacketType
 from .identity import ClientRule, identify_client
 from .obfuscation import ObfuscationError, deobfuscate, obfuscate
-from .session import Connection, ReplyKind, SessionError, classify_reply
+from .session import MAX_ACTIVE_SESSIONS, Connection, ReplyKind, SessionError, classify_reply
 
 __all__ = [
+    "DEFAULT_IDLE_TIMEOUT",
+    "DEFAULT_MAX_CONNECTIONS",
     "MIN_SECRET_LENGTH",
     "Policy",
     "SecretStore",
@@ -58,6 +61,12 @@ log = logging.getLogger(__name__)
 
 MIN_SECRET_LENGTH = 16
 """RFC 8907 sec. 10.5.1: administrators SHOULD configure at least 16 characters."""
+
+DEFAULT_IDLE_TIMEOUT = 300.0
+"""Seconds one read may wait. RFC 8907 sec. 4.3 requires a configured inactivity timeout and gives no value."""
+
+DEFAULT_MAX_CONNECTIONS = 1024
+"""Connections served at once. Library policy; RFC 8907 gives no number."""
 
 Address = ipaddress.IPv4Address | ipaddress.IPv6Address
 Network = ipaddress.IPv4Network | ipaddress.IPv6Network
@@ -159,7 +168,7 @@ class StaticPolicy(Policy):
             state["user"] = cont.user_msg
             return AuthenReply(AuthenStatus.GETPASS, flags=1, server_msg=b"Password: ")
         known = self.users.get(state["user"])
-        ok = known is not None and known == cont.user_msg
+        ok = known is not None and hmac.compare_digest(known, cont.user_msg)
         return AuthenReply(AuthenStatus.PASS if ok else AuthenStatus.FAIL)
 
     def authorize(self, client: str, request: AuthorRequest) -> AuthorReply:
@@ -215,8 +224,18 @@ async def handle_connection(
     *,
     tls: bool = False,
     client_rules: Sequence[ClientRule] | None = None,
+    idle_timeout: float | None = DEFAULT_IDLE_TIMEOUT,
+    max_active_sessions: int = MAX_ACTIVE_SESSIONS,
 ) -> None:
     """Serve one connection until the session rules or the peer end it.
+
+    ``idle_timeout`` is how long, in seconds, one read of a header or of a body may take: a peer that
+    sends nothing, or a few bytes and then nothing, is disconnected when it runs out. RFC 8907 sec. 4.3
+    says "a server MUST be configured to time out a Single Connection Mode TCP connection after a
+    specific period of inactivity"; the default is this library's policy (300 s, so a client that
+    multiplexes sessions with a few minutes between them is not cut off; an operator with fewer
+    clients wants less). ``None`` turns it off and is the caller's explicit choice.
+    ``max_active_sessions`` is :class:`~tacacs.session.Connection`'s cap on sessions open at once.
 
     With ``tls`` the stream is already a TLS 1.3 channel (RFC 9887): bodies are never obfuscated,
     the client needs no shared secret, and a packet without the unencrypted flag is answered with
@@ -230,8 +249,12 @@ async def handle_connection(
     peer = writer.get_extra_info("peername")
     client = peer[0] if peer else ""
     secret = None if tls else (policy.secrets.lookup(client) if client else None)
-    connection = Connection(client=False)
+    connection = Connection(client=False, max_active_sessions=max_active_sessions)
     states: dict[int, dict] = {}
+
+    async def read(length: int) -> bytes:
+        return await asyncio.wait_for(reader.readexactly(length), idle_timeout)
+
     try:
         if tls and client_rules is not None:
             ssl_object = writer.get_extra_info("ssl_object")
@@ -244,11 +267,11 @@ async def handle_connection(
         ):  # no secret, no conversation (sec. 10.5.1: a secret for each client)
             return
         while not connection.must_close:
-            header = hdr.decode_header(await reader.readexactly(hdr.HEADER_LENGTH))
+            header = hdr.decode_header(await read(hdr.HEADER_LENGTH))
             hdr.check_header(header, from_client=True)
             if header.unencrypted and not policy.allow_unencrypted and not tls:
                 return
-            body = await reader.readexactly(header.length)
+            body = await read(header.length)
             if tls and not header.unencrypted:  # RFC 9887 sec. 4 para 5
                 answer, _ = _error_reply(header.type)
                 reply = Header(
@@ -288,8 +311,8 @@ async def handle_connection(
             if kind is not ReplyKind.MORE:
                 connection.complete(header.session_id, kind, connection_error=broken)
                 states.pop(header.session_id, None)
-    except (asyncio.IncompleteReadError, ConnectionError, HeaderError, SessionError):
-        pass  # the peer left, or broke a rule: the connection ends, nothing is answered
+    except (asyncio.IncompleteReadError, ConnectionError, HeaderError, SessionError, TimeoutError):
+        pass  # the peer left, went quiet, or broke a rule: the connection ends, nothing is answered
     finally:
         writer.close()
 
@@ -301,6 +324,9 @@ async def start_server(
     *,
     ssl_context: ssl.SSLContext | None = None,
     client_rules: Sequence[ClientRule] | None = None,
+    idle_timeout: float | None = DEFAULT_IDLE_TIMEOUT,
+    max_connections: int | None = DEFAULT_MAX_CONNECTIONS,
+    max_active_sessions: int = MAX_ACTIVE_SESSIONS,
 ) -> asyncio.Server:
     """Start listening and return the ``asyncio.Server``; ``port`` 0 picks a free one.
 
@@ -308,9 +334,20 @@ async def start_server(
     only (sec. 3.2: earlier versions MUST NOT be used); anything lower is refused here.
     ``client_rules`` is the sec. 3.4.2 client identity check of :func:`handle_connection`, and
     needs ``ssl_context``.
+
+    ``idle_timeout`` and ``max_active_sessions`` are those of :func:`handle_connection`.
+    ``max_connections`` is how many connections are served at once: one past it is closed at once,
+    unanswered, and nothing is kept for it. The default of 1024 is this library's policy (RFC 8907
+    names no number): each served connection holds a socket, a stream reader and the session state,
+    and the largest single read is one packet body of 65,536 bytes (``header.DEFAULT_MAX_LENGTH``),
+    so the worst case is bounded by
+    about 64 MiB of buffers; an operator sizes it to the number of clients. ``None`` removes the
+    cap and is the caller's explicit choice.
     """
     if client_rules is not None and ssl_context is None:
         raise ValueError("client identity rules need a TLS listener (RFC 9887 sec. 3.4.2)")
+    if max_connections is not None and max_connections < 1:
+        raise ValueError("max_connections must be at least 1")
     if ssl_context is not None and (
         ssl_context.minimum_version != ssl.TLSVersion.TLSv1_3
         or ssl_context.maximum_version == ssl.TLSVersion.TLSv1_2
@@ -320,10 +357,26 @@ async def start_server(
         for warning in policy.secrets.warnings():
             log.warning("%s", warning)
 
+    serving = 0
+
     async def on_connect(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        await handle_connection(
-            reader, writer, policy, tls=ssl_context is not None, client_rules=client_rules
-        )
+        nonlocal serving
+        if max_connections is not None and serving >= max_connections:
+            writer.close()  # over the cap: no answer, no state
+            return
+        serving += 1
+        try:
+            await handle_connection(
+                reader,
+                writer,
+                policy,
+                tls=ssl_context is not None,
+                client_rules=client_rules,
+                idle_timeout=idle_timeout,
+                max_active_sessions=max_active_sessions,
+            )
+        finally:
+            serving -= 1
 
     return await asyncio.start_server(on_connect, host, port, ssl=ssl_context)
 
@@ -335,15 +388,27 @@ async def serve(
     *,
     ssl_context: ssl.SSLContext | None = None,
     client_rules: Sequence[ClientRule] | None = None,
+    idle_timeout: float | None = DEFAULT_IDLE_TIMEOUT,
+    max_connections: int | None = DEFAULT_MAX_CONNECTIONS,
+    max_active_sessions: int = MAX_ACTIVE_SESSIONS,
 ) -> None:
     """Run a TACACS+ server on ``host``:``port`` until cancelled (RFC 8907 sec. 4).
 
     Every client needs a secret in ``policy.secrets`` (sec. 4.5, 10.5.1); a connection from an
     address without one is closed unanswered. Sec. 10.5.1 warnings are logged at start. With
     ``ssl_context`` it serves TACACS+ over TLS 1.3 instead (RFC 9887), where no secret is used.
+    ``idle_timeout``, ``max_connections`` and ``max_active_sessions`` are those of
+    :func:`start_server`.
     """
     server = await start_server(
-        host, port, policy, ssl_context=ssl_context, client_rules=client_rules
+        host,
+        port,
+        policy,
+        ssl_context=ssl_context,
+        client_rules=client_rules,
+        idle_timeout=idle_timeout,
+        max_connections=max_connections,
+        max_active_sessions=max_active_sessions,
     )
     async with server:
         await server.serve_forever()

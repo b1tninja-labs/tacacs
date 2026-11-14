@@ -142,6 +142,51 @@ def test_session_completion_and_errors():
         client.complete(S2, ReplyKind.MORE)
 
 
+def test_a_finished_session_is_not_kept_but_its_id_is_still_refused():
+    """D1 finding 8: `_sessions` kept one entry per session id for the life of the connection (181 bytes each)."""
+    client, server = Connection(client=True), Connection(client=False)
+    for number in range(20_000):
+        exchange(
+            client,
+            server,
+            number + 1,
+            1,
+            cflags=FLAG_SINGLE_CONNECT if number == 0 else 0,
+            sflags=FLAG_SINGLE_CONNECT if number == 0 else 0,
+        )
+        client.complete(number + 1, ReplyKind.PASS)
+        server.complete(number + 1, ReplyKind.PASS)
+    assert len(server._sessions) == 0
+    assert server.active == 0
+    assert len(server._finished) <= 1024  # the remembered ids stay bounded
+    # the recent ids are still refused, as completed sessions
+    with pytest.raises(SessionError, match="already used"):
+        server.received(hdr(20_000, 1))
+    with pytest.raises(SessionError, match="completed"):
+        server.received(hdr(20_000, 3))
+    # and the connection carries on: a new id is a new session
+    exchange(client, server, 0x7FFF0001, 1)
+    assert server.active == 1
+
+
+def test_a_connection_caps_its_concurrent_sessions():
+    """Sessions that never complete are what an attacker holds; the cap is this library's policy (no RFC number)."""
+    server = Connection(client=False, max_active_sessions=3)
+    server.received(hdr(S1, 1, FLAG_SINGLE_CONNECT))
+    server.sent(hdr(S1, 2, FLAG_SINGLE_CONNECT))
+    server.received(hdr(S2, 1))
+    server.received(hdr(S3, 1))
+    with pytest.raises(SessionError, match="too many"):
+        server.received(hdr(0x44444444, 1))
+    assert server.active == 3
+    server.complete(S2, ReplyKind.PASS)  # a slot frees when a session completes
+    server.received(hdr(0x44444444, 1))
+    assert server.active == 3
+    assert Connection(client=False).max_active_sessions == 64
+    with pytest.raises(ValueError, match="max_active_sessions"):
+        Connection(client=False, max_active_sessions=0)
+
+
 def test_reply_statuses_map_to_what_the_client_does():
     authen = {
         AuthenStatus.PASS: ReplyKind.PASS,

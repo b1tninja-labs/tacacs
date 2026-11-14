@@ -190,6 +190,90 @@ async def test_secret_per_client():
         c.writer.close()
 
 
+async def test_an_idle_connection_is_closed_after_the_idle_timeout():
+    """RFC 8907 sec. 4.3: "a server MUST be configured to time out a Single Connection Mode TCP connection
+    after a specific period of inactivity". D1 finding 8: `handle_connection` had no read timeout at all."""
+    server = await start_server("127.0.0.1", 0, policy(), idle_timeout=0.3)
+    port = server.sockets[0].getsockname()[1]
+    async with server:
+        silent = await connect(port)  # sends nothing
+        slow = await connect(port)
+        slow.writer.write(b"\xc0\x01\x01\x00")  # four bytes of a twelve byte header, then nothing
+        await slow.writer.drain()
+        assert await silent.closed()
+        assert await slow.closed()
+        silent.writer.close()
+        slow.writer.close()
+
+
+def test_the_default_idle_timeout_and_connection_cap_are_finite():
+    import inspect
+
+    from tacacs.server import handle_connection, serve
+
+    for function in (start_server, serve):
+        parameters = inspect.signature(function).parameters
+        assert parameters["idle_timeout"].default == 300.0
+        assert parameters["max_connections"].default == 1024
+        assert parameters["max_active_sessions"].default == 64
+    assert inspect.signature(handle_connection).parameters["idle_timeout"].default == 300.0
+
+
+async def test_connections_over_the_cap_are_closed_unanswered_and_a_slot_frees_when_one_ends():
+    server = await start_server("127.0.0.1", 0, policy(), max_connections=2)
+    port = server.sockets[0].getsockname()[1]
+    async with server:
+        first, second = await connect(port), await connect(port)
+        request = authorize_command("alice", "show").encode()
+        await first.send(PacketType.AUTHOR, 1, 1, request, flags=FLAG_SINGLE_CONNECT)
+        await first.receive()  # the first two are being served
+        await second.send(PacketType.AUTHOR, 2, 1, request, flags=FLAG_SINGLE_CONNECT)
+        await second.receive()
+        third = await connect(port)
+        assert await third.closed()  # no answer, no state: closed at once
+        third.writer.close()
+        first.writer.close()
+        for _ in range(50):  # the server notices the close and frees the slot
+            fourth = await connect(port)
+            await fourth.send(PacketType.AUTHOR, 4, 1, request)
+            try:
+                header, _ = await asyncio.wait_for(fourth.receive(), 1)
+            except (asyncio.IncompleteReadError, ConnectionError, TimeoutError):
+                fourth.writer.close()
+                await asyncio.sleep(0.05)
+                continue
+            assert header.session_id == 4
+            fourth.writer.close()
+            break
+        else:
+            pytest.fail("a slot never freed after a connection closed")
+        second.writer.close()
+
+
+async def test_a_peer_that_never_completes_sessions_is_cut_off_at_the_session_cap():
+    server = await start_server("127.0.0.1", 0, policy(), max_active_sessions=2)
+    port = server.sockets[0].getsockname()[1]
+    async with server:
+        c = await connect(port)
+        start = authenticate_start("", "tty1").encode()
+        await c.send(PacketType.AUTHEN, 1, 1, start, flags=FLAG_SINGLE_CONNECT)
+        assert AuthenReply.decode((await c.receive())[1]).status == AuthenStatus.GETUSER
+        await c.send(PacketType.AUTHEN, 2, 1, start)  # GETUSER keeps both sessions open
+        assert AuthenReply.decode((await c.receive())[1]).status == AuthenStatus.GETUSER
+        await c.send(PacketType.AUTHEN, 3, 1, start)
+        assert await c.closed()
+        c.writer.close()
+
+
+def test_the_fixture_password_check_is_constant_time():
+    """A fixture, but a copy-paste target: the comparison must not be `==` on the secret."""
+    import tacacs.server as module
+
+    source = __import__("inspect").getsource(module.StaticPolicy.authen_continue)
+    assert "compare_digest" in source
+    assert "known == " not in source
+
+
 def test_secret_store_lookup_and_warnings(caplog):
     store = SecretStore(
         {
