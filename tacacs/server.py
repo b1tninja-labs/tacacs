@@ -22,7 +22,7 @@ import ipaddress
 import logging
 import ssl
 from abc import ABC, abstractmethod
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 
 from . import header as hdr
@@ -40,6 +40,7 @@ from .body import (
     BodyError,
 )
 from .header import FLAG_SINGLE_CONNECT, FLAG_UNENCRYPTED, Header, HeaderError, PacketType
+from .identity import ClientRule, identify_client
 from .obfuscation import ObfuscationError, deobfuscate, obfuscate
 from .session import Connection, ReplyKind, SessionError, classify_reply
 
@@ -213,12 +214,18 @@ async def handle_connection(
     policy: Policy,
     *,
     tls: bool = False,
+    client_rules: Sequence[ClientRule] | None = None,
 ) -> None:
     """Serve one connection until the session rules or the peer end it.
 
     With ``tls`` the stream is already a TLS 1.3 channel (RFC 9887): bodies are never obfuscated,
     the client needs no shared secret, and a packet without the unencrypted flag is answered with
     the ERROR status for its type, flag set, after which the session ends (sec. 4 para 5).
+
+    ``client_rules`` (TLS only) is the sec. 3.4.2 client identity check: the connection is closed,
+    before a TACACS+ byte is read, unless the client's validated certificate and source address
+    satisfy one of the rules (see :mod:`tacacs.identity`). A connection with no certificate, as
+    with a PSK, never satisfies one. ``None`` leaves the choice to the certificate path check alone.
     """
     peer = writer.get_extra_info("peername")
     client = peer[0] if peer else ""
@@ -226,6 +233,12 @@ async def handle_connection(
     connection = Connection(client=False)
     states: dict[int, dict] = {}
     try:
+        if tls and client_rules is not None:
+            ssl_object = writer.get_extra_info("ssl_object")
+            certificate = ssl_object.getpeercert() if ssl_object is not None else None
+            if identify_client(client_rules, certificate, client or None) is None:
+                log.warning("refusing %s: its certificate matches no client rule", client or "?")
+                return
         if (
             secret is None and not tls
         ):  # no secret, no conversation (sec. 10.5.1: a secret for each client)
@@ -282,13 +295,22 @@ async def handle_connection(
 
 
 async def start_server(
-    host: str, port: int, policy: Policy, *, ssl_context: ssl.SSLContext | None = None
+    host: str,
+    port: int,
+    policy: Policy,
+    *,
+    ssl_context: ssl.SSLContext | None = None,
+    client_rules: Sequence[ClientRule] | None = None,
 ) -> asyncio.Server:
     """Start listening and return the ``asyncio.Server``; ``port`` 0 picks a free one.
 
     With ``ssl_context`` the listener is TACACS+ over TLS (RFC 9887). The context must be TLS 1.3
     only (sec. 3.2: earlier versions MUST NOT be used); anything lower is refused here.
+    ``client_rules`` is the sec. 3.4.2 client identity check of :func:`handle_connection`, and
+    needs ``ssl_context``.
     """
+    if client_rules is not None and ssl_context is None:
+        raise ValueError("client identity rules need a TLS listener (RFC 9887 sec. 3.4.2)")
     if ssl_context is not None and (
         ssl_context.minimum_version != ssl.TLSVersion.TLSv1_3
         or ssl_context.maximum_version == ssl.TLSVersion.TLSv1_2
@@ -299,13 +321,20 @@ async def start_server(
             log.warning("%s", warning)
 
     async def on_connect(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        await handle_connection(reader, writer, policy, tls=ssl_context is not None)
+        await handle_connection(
+            reader, writer, policy, tls=ssl_context is not None, client_rules=client_rules
+        )
 
     return await asyncio.start_server(on_connect, host, port, ssl=ssl_context)
 
 
 async def serve(
-    host: str, port: int, policy: Policy, *, ssl_context: ssl.SSLContext | None = None
+    host: str,
+    port: int,
+    policy: Policy,
+    *,
+    ssl_context: ssl.SSLContext | None = None,
+    client_rules: Sequence[ClientRule] | None = None,
 ) -> None:
     """Run a TACACS+ server on ``host``:``port`` until cancelled (RFC 8907 sec. 4).
 
@@ -313,6 +342,8 @@ async def serve(
     address without one is closed unanswered. Sec. 10.5.1 warnings are logged at start. With
     ``ssl_context`` it serves TACACS+ over TLS 1.3 instead (RFC 9887), where no secret is used.
     """
-    server = await start_server(host, port, policy, ssl_context=ssl_context)
+    server = await start_server(
+        host, port, policy, ssl_context=ssl_context, client_rules=client_rules
+    )
     async with server:
         await server.serve_forever()

@@ -6,7 +6,7 @@ and Python has no client and no server.
 
 from __future__ import annotations
 
-from . import apps, body, cli, client, header, model, obfuscation, server, tls
+from . import apps, body, cli, client, header, identity, model, obfuscation, server, tls
 from .body import account_command, authenticate_start, authorize_command
 from .client import login
 from .header import decode_header, encode_header
@@ -30,6 +30,7 @@ __all__ = [
     "deobfuscate",
     "encode_header",
     "header",
+    "identity",
     "login",
     "model",
     "obfuscate",

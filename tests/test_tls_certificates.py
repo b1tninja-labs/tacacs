@@ -25,6 +25,7 @@ from cryptography.x509.oid import NameOID
 from tacacs import header as hdr
 from tacacs.body import AuthenContinue, AuthenReply, AuthenStatus, authenticate_start
 from tacacs.header import Header, PacketType
+from tacacs.identity import ClientRule, certificate_names, identify_client
 from tacacs.server import SecretStore, StaticPolicy, start_server
 from tacacs.tls import TLS_PORT, TlsConnection, connect_tls, tls_client_context, tls_server_context
 
@@ -130,29 +131,46 @@ def pki(tmp_path):
     client = make_leaf(
         tmp_path, "client", ca_key, ca_cert, [x509.DNSName(CLIENT_NAME)], client=True
     )
+    # a client whose certificate also names the address it connects from (sec. 3.4.2 by address)
+    client_ip = make_leaf(
+        tmp_path,
+        "client-ip",
+        ca_key,
+        ca_cert,
+        [x509.DNSName(CLIENT_NAME), x509.IPAddress(ipaddress.ip_address("127.0.0.1"))],
+        client=True,
+    )
     _other_key, _other_cert, stranger = make_ca(tmp_path, "some-other-ca")
-    return {"ca": ca, "server": server, "client": client, "stranger": stranger}
+    return {
+        "ca": ca,
+        "server": server,
+        "client": client,
+        "client_ip": client_ip,
+        "stranger": stranger,
+    }
 
 
 def policy() -> StaticPolicy:
     return StaticPolicy(SecretStore(), users={b"alice": b"wonderland"})
 
 
-async def listener(pki):
+async def listener(pki, client_rules=None):
     context = tls_server_context(
         str(pki["server"].cert_pem),
         str(pki["server"].key_pem),
         client_cafile=str(pki["ca"].cert_pem),
     )
-    server = await start_server("127.0.0.1", 0, policy(), ssl_context=context)
+    server = await start_server(
+        "127.0.0.1", 0, policy(), ssl_context=context, client_rules=client_rules
+    )
     return server, server.sockets[0].getsockname()[1]
 
 
-def client_context(pki, *, with_certificate=True, cafile="ca"):
+def client_context(pki, *, with_certificate=True, cafile="ca", leaf="client"):
     return tls_client_context(
         cafile=str(pki[cafile].cert_pem),
-        certfile=str(pki["client"].cert_pem) if with_certificate else None,
-        keyfile=str(pki["client"].key_pem) if with_certificate else None,
+        certfile=str(pki[leaf].cert_pem) if with_certificate else None,
+        keyfile=str(pki[leaf].key_pem) if with_certificate else None,
     )
 
 
@@ -307,3 +325,113 @@ def test_tls_server_context_is_tls13_and_demands_a_client_certificate(pki):
     )
     assert context.minimum_version == ssl.TLSVersion.TLSv1_3
     assert context.verify_mode == ssl.CERT_REQUIRED
+
+
+# RFC 9887 sec. 3.4.2: which client the validated certificate stands for. ``getpeercert()`` spells
+# the subjectAltName the way the ``ssl`` module does, which is what the server hands to the check.
+CERT = {
+    "subjectAltName": (
+        ("DNS", "Client.Example."),
+        ("DNS", "*.shared.example"),
+        ("IP Address", "192.0.2.7"),
+        ("IP Address", "2001:DB8:0:0:0:0:0:1"),
+        ("email", "ops@example.org"),
+    )
+}
+
+
+def test_certificate_names_reads_dns_and_ip_entries_and_ignores_the_rest():
+    names = certificate_names(CERT)
+    assert names.dns == {"client.example", "*.shared.example"}
+    assert names.ips == {ipaddress.ip_address("192.0.2.7"), ipaddress.ip_address("2001:db8::1")}
+    assert certificate_names(None) == certificate_names({}) == certificate_names({"subject": ()})
+    assert certificate_names({"subjectAltName": (("IP Address", "not-an-address"),)}).ips == set()
+
+
+def test_client_rules_match_by_shared_identity_and_by_address():
+    found = identify_client
+    # a shared dNSName identity: no case, no trailing dot, and the client may connect from anywhere
+    assert found([ClientRule(identity="CLIENT.example")], CERT, "203.0.113.9")
+    assert found([ClientRule(identity="client.example.")], CERT, None)
+    assert found([ClientRule(identity="2001:db8::1")], CERT, "203.0.113.9")  # iPAddress identity
+    assert not found([ClientRule(identity="other.example")], CERT, "192.0.2.7")
+    # a wildcard in the certificate is not expanded, and a wildcard cannot be configured
+    assert not found([ClientRule(identity="host.shared.example")], CERT, "192.0.2.7")
+    with pytest.raises(ValueError, match="wildcard"):
+        ClientRule(identity="*.shared.example")
+    # network-address-based: the source address is the configured address and is in the certificate
+    assert found([ClientRule(address="192.0.2.7")], CERT, "192.0.2.7")
+    assert found([ClientRule(address="192.0.2.7")], CERT, "::ffff:192.0.2.7")  # dual-stack listener
+    assert found([ClientRule(address="2001:db8::1")], CERT, "2001:DB8::1")
+    assert not found([ClientRule(address="192.0.2.7")], CERT, "192.0.2.8")  # not its source
+    assert not found([ClientRule(address="192.0.2.8")], CERT, "192.0.2.8")  # not in the cert
+    assert not found([ClientRule(address="192.0.2.7")], CERT, None)
+    # with both set, both must hold; the first rule that holds is the one returned
+    both = ClientRule(address="192.0.2.7", identity="other.example")
+    assert not found([both], CERT, "192.0.2.7")
+    wanted = ClientRule(identity="client.example", name="edge-1")
+    assert found([both, wanted], CERT, "192.0.2.7") is wanted
+    # no certificate (a PSK connection) and no rules never identify a client
+    assert found([wanted], None, "192.0.2.7") is None
+    assert found([], CERT, "192.0.2.7") is None
+
+
+def test_a_client_rule_must_say_something_and_say_it_in_ascii():
+    with pytest.raises(ValueError, match="needs an address"):
+        ClientRule()
+    with pytest.raises(ValueError, match="A-label"):
+        ClientRule(identity="bücher.example")
+    with pytest.raises(ValueError, match="A-label"):
+        ClientRule(identity="")
+    with pytest.raises(ValueError, match="does not appear"):
+        ClientRule(address="not-an-address")
+    # a subject common name is not an identity here: the certificate has no subjectAltName
+    assert identify_client([ClientRule(identity="client.example")], {"subject": ()}, None) is None
+
+
+async def _served(pki, rules, leaf):
+    """Whether a listener under ``rules`` answers a client presenting the ``leaf`` certificate."""
+    server, port = await listener(pki, rules)
+    async with server:
+        connection = await connect_tls(
+            "127.0.0.1", client_context(pki, leaf=leaf), port=port, server_name=SERVER_NAME
+        )
+        start = authenticate_start("alice", "tty1", "127.0.0.1")
+        await send(connection, PacketType.AUTHEN, 0xCC000002, 1, start.encode())
+        try:
+            _, body = await receive(connection)
+        except (asyncio.IncompleteReadError, ssl.SSLError, OSError):
+            return False
+        finally:
+            await connection.close()
+        return AuthenReply.decode(body).status == AuthenStatus.GETPASS
+
+
+async def test_listener_serves_a_client_whose_shared_identity_is_configured(pki):
+    assert await _served(pki, [ClientRule(identity=CLIENT_NAME)], "client")
+
+
+async def test_listener_closes_a_validated_client_that_matches_no_rule(pki):
+    # the certificate verifies against the CA, yet no rule names this client: closed unanswered
+    assert not await _served(pki, [ClientRule(identity="someone-else.example")], "client")
+    assert not await _served(pki, [], "client")
+
+
+async def test_listener_matches_the_source_address_against_the_certificate(pki):
+    # the client connects from 127.0.0.1; its second certificate carries that iPAddress
+    assert await _served(pki, [ClientRule(address="127.0.0.1")], "client_ip")
+    # the first certificate has no iPAddress, so the same rule does not hold
+    assert not await _served(pki, [ClientRule(address="127.0.0.1")], "client")
+    # a rule for another address is not satisfied by a certificate that names 127.0.0.1
+    assert not await _served(pki, [ClientRule(address="127.0.0.2")], "client_ip")
+
+
+async def test_listener_without_rules_keeps_trusting_the_certificate_path_alone(pki):
+    assert await _served(pki, None, "client")
+
+
+async def test_client_rules_need_a_tls_listener():
+    with pytest.raises(ValueError, match="TLS listener"):
+        await start_server(
+            "127.0.0.1", 0, policy(), client_rules=[ClientRule(identity="client.example")]
+        )
