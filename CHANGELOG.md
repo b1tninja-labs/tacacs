@@ -5,8 +5,8 @@ The format follows Keep a Changelog, and this project adheres to Semantic Versio
 ## Unreleased
 
 The package is no longer a shell. The header, obfuscation and every body codec, the single-connection
-session rules, a test-fixture server and the RFC 9887 TLS transport are built; `client.login()` and the
-client driver are still stubs, and [ROADMAP.md](ROADMAP.md) lists what is left.
+session rules, a test-fixture server, the RFC 9887 TLS transport and an ASCII-login client driver
+(`client.login()`, with backup servers and timeouts) are built, and [ROADMAP.md](ROADMAP.md) lists what is left.
 
 ### Added
 

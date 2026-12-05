@@ -23,8 +23,9 @@ import ipaddress
 import logging
 import ssl
 from abc import ABC, abstractmethod
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
 
 from . import header as hdr
 from .body import (
@@ -50,6 +51,8 @@ __all__ = [
     "DEFAULT_MAX_CONNECTIONS",
     "MIN_SECRET_LENGTH",
     "Policy",
+    "SecretPolicy",
+    "SecretPolicyError",
     "SecretStore",
     "StaticPolicy",
     "handle_connection",
@@ -72,26 +75,101 @@ Address = ipaddress.IPv4Address | ipaddress.IPv6Address
 Network = ipaddress.IPv4Network | ipaddress.IPv6Network
 
 
+class SecretPolicyError(ValueError):
+    """A secret that the store's ``SecretPolicy`` refuses. The message never contains the secret."""
+
+
+@dataclass(frozen=True)
+class SecretPolicy:
+    """Minimum complexity and maximum age for shared secrets (RFC 8907 sec. 10.5.1).
+
+    The section says servers "MUST support policy to define minimum complexity for shared keys" and
+    that server management "MUST provide a mechanism to track secret key lifetimes and notify
+    administrators"; it gives no numbers and no definition of complexity. These are this library's
+    reading: ``min_length`` octets, at least ``min_classes`` of the four character classes
+    (lower case, upper case, digit, anything else) present, and ``max_age`` after which a secret is
+    reported as due for replacement. ``None`` for ``max_age`` tracks no lifetime.
+    """
+
+    min_length: int = MIN_SECRET_LENGTH
+    min_classes: int = 1
+    max_age: timedelta | None = None
+
+    def __post_init__(self) -> None:
+        if self.min_length < 1:
+            raise ValueError("min_length must be at least 1")
+        if not 1 <= self.min_classes <= 4:
+            raise ValueError("min_classes must be between 1 and 4")
+
+    def violations(self, secret: bytes) -> list[str]:
+        """What is wrong with ``secret``, as sentences that do not repeat it."""
+        out = []
+        if len(secret) < self.min_length:
+            out.append(f"the secret is shorter than {self.min_length} characters")
+        text = secret.decode("latin-1")
+        classes = sum(
+            (
+                any(c.islower() for c in text),
+                any(c.isupper() for c in text),
+                any(c.isdigit() for c in text),
+                any(not c.isalnum() for c in text),
+            )
+        )
+        if classes < self.min_classes:
+            out.append(f"the secret has fewer than {self.min_classes} of the 4 character classes")
+        return out
+
+
 class SecretStore:
     """Shared secrets by client address or network (RFC 8907 sec. 4.5, 10.5.1).
 
     A client is an address or a CIDR network; the most specific match wins, and an address with no
     match has no secret, so the server cannot talk to it at all (there is no default secret). The
     secret is never shown: ``repr`` and ``warnings`` name clients, not secrets.
+
+    With a ``policy`` every added secret must satisfy its complexity rule (``SecretPolicyError``
+    otherwise, nothing stored), and the store records when each secret was set, from ``clock`` (UTC
+    now by default) or the ``set_at`` given to ``add``. ``expired`` and ``warnings`` then name the
+    clients whose secret is older than ``policy.max_age``.
     """
 
-    def __init__(self, secrets: Mapping[str, bytes] | None = None) -> None:
+    def __init__(
+        self,
+        secrets: Mapping[str, bytes] | None = None,
+        *,
+        policy: SecretPolicy | None = None,
+        clock: Callable[[], datetime] | None = None,
+    ) -> None:
         self._secrets: dict[Network, bytes] = {}
+        self._set_at: dict[Network, datetime] = {}
+        self.policy = policy
+        self._clock = clock or (lambda: datetime.now(UTC))
         for client, secret in (secrets or {}).items():
             self.add(client, secret)
 
     def __repr__(self) -> str:
         return f"SecretStore(clients={[str(n) for n in self._secrets]})"
 
-    def add(self, client: str, secret: bytes) -> None:
+    def add(self, client: str, secret: bytes, *, set_at: datetime | None = None) -> None:
+        """Store ``secret`` for ``client``; ``set_at`` is when it was set, now if not given."""
         if not isinstance(secret, bytes | bytearray) or not secret:
             raise ValueError("a shared secret must be non-empty bytes")
-        self._secrets[ipaddress.ip_network(client, strict=False)] = bytes(secret)
+        network = ipaddress.ip_network(client, strict=False)
+        if self.policy is not None and (problems := self.policy.violations(bytes(secret))):
+            raise SecretPolicyError(f"refused the secret for {network}: " + "; ".join(problems))
+        self._secrets[network] = bytes(secret)
+        self._set_at[network] = self._clock() if set_at is None else set_at
+
+    def expired(self) -> list[str]:
+        """The clients whose secret is older than the policy's ``max_age``, as networks."""
+        if self.policy is None or self.policy.max_age is None:
+            return []
+        now = self._clock()
+        return [
+            str(network)
+            for network, born in self._set_at.items()
+            if now - born > self.policy.max_age
+        ]
 
     def lookup(self, address: str | Address) -> bytes | None:
         """The secret of the most specific network containing ``address``, or ``None``."""
@@ -114,6 +192,11 @@ class SecretStore:
                 out.append(
                     f"the secret for {network} is shorter than {MIN_SECRET_LENGTH} characters"
                 )
+        out += [
+            f"the secret for {client} is older than {self.policy.max_age}: replace it"
+            for client in self.expired()
+            if self.policy is not None
+        ]
         out += [
             "clients share one secret: " + ", ".join(sorted(clients))
             for clients in by_secret.values()

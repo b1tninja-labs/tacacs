@@ -19,6 +19,7 @@ from .header import Header
 __all__ = [
     "PSK_SUPPORTED",
     "TLS_PORT",
+    "PskIdentityError",
     "PskUnavailableError",
     "TlsConnection",
     "TlsPolicyError",
@@ -35,6 +36,10 @@ TLS_PORT = 300  # RFC 9887 sec. 7: service "tacacss", TCP port 300
 
 class TlsPolicyError(ValueError):
     """A packet that breaks RFC 9887 sec. 4: the unencrypted flag is not set over TLS."""
+
+
+class PskIdentityError(ValueError):
+    """A PSK identity that the ``ssl`` module cannot carry as the exact octets given (RFC 9257 sec. 6.1.1)."""
 
 
 class PskUnavailableError(NotImplementedError):
@@ -168,14 +173,45 @@ _NO_PSK = (
 )
 
 
-def psk_client_context(identity: str, key: bytes) -> ssl.SSLContext:
+MAX_PSK_IDENTITY = 65535
+"""RFC 9257 sec. 6.1.1: RFC 8446 allows a PSK identity of 1 to 65535 octets."""
+
+
+def _psk_identity_text(identity: str | bytes) -> str:
+    """The ``str`` that the ``ssl`` callbacks need for exactly these identity octets.
+
+    The callbacks encode ``str`` as UTF-8 and stop at a NUL octet, so only octets that are valid
+    UTF-8 and hold no NUL pass through unchanged. Any other identity is refused here rather than
+    sent truncated, and an empty one or one over 65535 octets is refused as RFC 8446 does.
+    """
+    try:
+        octets = identity if isinstance(identity, bytes) else identity.encode("utf-8")
+        text = octets.decode("utf-8")
+    except UnicodeError as error:
+        raise PskIdentityError(
+            "this PSK identity is not UTF-8 text, which the ssl module requires"
+        ) from error
+    if b"\x00" in octets:
+        raise PskIdentityError(
+            "a PSK identity with a NUL octet would be cut short by the ssl module"
+        )
+    if not 1 <= len(octets) <= MAX_PSK_IDENTITY:
+        raise PskIdentityError(
+            f"a PSK identity is 1 to {MAX_PSK_IDENTITY} octets (RFC 9257 sec. 6.1.1)"
+        )
+    return text
+
+
+def psk_client_context(identity: str | bytes, key: bytes) -> ssl.SSLContext:
     """A client context that authenticates with an external PSK, TLS 1.3 only (RFC 9887 sec. 3.5).
 
     Measured on Python 3.14.3 with OpenSSL 3.0.18 (``tests/test_tls_psk.py``): the handshake
     completes at TLS 1.3 with no certificate on either side, and a wrong key fails it. There is no
     server certificate, so ``check_hostname`` is off and the PSK is the authentication. The ``ssl``
-    callback gives the identity as ``str``, so an identity that is not text cannot be offered
-    (sec. 3.5 para 4 asks for identities of at least 16 octets, which text can be). The key is
+    callback gives the identity as ``str``, so an identity given as ``bytes`` is offered only if it
+    is UTF-8 with no NUL octet; any other raises ``PskIdentityError`` (RFC 9257 sec. 6.1.1 makes
+    the identity opaque octets, which this module cannot carry in full; sec. 3.5 para 4 asks for
+    identities of at least 16 octets, which text can be). The key is
     used as given: choosing, generating and distributing it follows RFC 9257 and is the caller's,
     and sec. 3.5 para 5 forbids reusing an obfuscation secret as a PSK.
 
@@ -185,15 +221,16 @@ def psk_client_context(identity: str, key: bytes) -> ssl.SSLContext:
     """
     if sys.version_info < (3, 13):
         raise PskUnavailableError(_NO_PSK)
+    text = _psk_identity_text(identity)
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     context.minimum_version = ssl.TLSVersion.TLSv1_3
     context.check_hostname = False
     context.verify_mode = ssl.CERT_NONE
-    context.set_psk_client_callback(lambda _hint: (identity, bytes(key)))
+    context.set_psk_client_callback(lambda _hint: (text, bytes(key)))
     return context
 
 
-def psk_server_context(keys: Mapping[str, bytes]) -> ssl.SSLContext:
+def psk_server_context(keys: Mapping[str, bytes] | Mapping[bytes, bytes]) -> ssl.SSLContext:
     """A server context that accepts the external PSKs in ``keys``, by identity (RFC 9887 sec. 3.5).
 
     An identity not in ``keys`` gets an empty key, which makes the handshake fail; the lookup
@@ -203,6 +240,6 @@ def psk_server_context(keys: Mapping[str, bytes]) -> ssl.SSLContext:
         raise PskUnavailableError(_NO_PSK)
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.minimum_version = ssl.TLSVersion.TLSv1_3
-    table = {name: bytes(key) for name, key in keys.items()}
+    table = {_psk_identity_text(name): bytes(key) for name, key in keys.items()}
     context.set_psk_server_callback(lambda identity: table.get(identity or "", b""))
     return context

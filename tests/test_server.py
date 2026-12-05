@@ -440,3 +440,47 @@ async def test_tls_listener_refuses_a_context_below_tls_13():
     context.minimum_version = ssl.TLSVersion.TLSv1_2
     with pytest.raises(ValueError, match=r"TLS 1.3"):
         await start_server("127.0.0.1", 0, StaticPolicy(SecretStore()), ssl_context=context)
+
+
+def test_secret_lifetime_and_complexity():
+    """RFC 8907 sec. 10.5.1: track secret key lifetimes and notify; policy for minimum complexity."""
+    from datetime import UTC, datetime, timedelta
+
+    from tacacs.server import SecretPolicy, SecretPolicyError
+
+    now = [datetime(2026, 1, 1, tzinfo=UTC)]
+    rule = SecretPolicy(min_length=20, min_classes=3, max_age=timedelta(days=90))
+    store = SecretStore(policy=rule, clock=lambda: now[0])
+    strong = b"Correct-Horse-Battery-9"  # lower, upper, digit, other; 23 octets
+    store.add("10.0.0.1", strong)
+    assert store.lookup("10.0.0.1") == strong
+    # complexity: too short, too few character classes; the refusal names the rule, not the secret
+    for weak, reason in (
+        (b"Short-1A", "shorter than 20"),
+        (b"a" * 40, "3 of the 4 character classes"),
+    ):
+        with pytest.raises(SecretPolicyError, match=reason) as refused:
+            store.add("10.0.0.2", weak)
+        assert weak.decode() not in str(refused.value)
+    assert store.lookup("10.0.0.2") is None  # a refused secret is not stored
+    assert rule.violations(strong) == []
+    assert len(rule.violations(b"a")) == 2
+    # lifetime: nothing to report while young, a notice per old secret afterwards, without the secret
+    assert store.expired() == []
+    assert not any("older than" in w for w in store.warnings())
+    now[0] += timedelta(days=89)
+    store.add("10.0.0.3", strong + b"x", set_at=now[0])  # a newer secret for another client
+    assert store.expired() == []
+    now[0] += timedelta(days=2)
+    assert store.expired() == ["10.0.0.1/32"]
+    notice = " ".join(w for w in store.warnings() if "older than" in w)
+    assert "10.0.0.1/32" in notice
+    assert "10.0.0.3" not in notice
+    assert "Correct" not in notice
+    # replacing the secret restarts the clock
+    store.add("10.0.0.1", strong + b"y")
+    assert store.expired() == []
+    # no policy, no rule: the store keeps its old behaviour
+    assert SecretStore({"10.0.0.9": b"x"}).expired() == []
+    with pytest.raises(ValueError, match="min_classes"):
+        SecretPolicy(min_classes=5)

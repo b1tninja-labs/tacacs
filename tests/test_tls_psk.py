@@ -81,3 +81,33 @@ def test_psk_handshake_fails_with_the_wrong_key_or_identity():
     old.minimum_version = ssl.TLSVersion.TLSv1_2
     old.maximum_version = ssl.TLSVersion.TLSv1_2
     assert "client_version" not in handshake(old, server)
+
+
+def test_binary_identity():
+    """RFC 9257 sec. 6.1.1: the identity is opaque octets, compared byte by byte.
+
+    The ``ssl`` callbacks carry ``str`` encoded as UTF-8 and cut it at the first NUL octet, so an
+    identity given as ``bytes`` is offered only when ``str`` can carry it without change, and is
+    refused loudly otherwise. Measured on Python 3.14.3, OpenSSL 3.0.18: a lone surrogate fails the
+    handshake, and an identity ``a\x00b`` reaches the server callback as ``a``.
+    """
+    from tacacs.tls import PskIdentityError
+
+    octets = "identité-0123456789".encode()  # UTF-8 octets, 20 of them
+    server = psk_server_context({octets: KEY})
+    # bytes on the client, bytes in the server table: matched byte for byte
+    assert handshake(psk_client_context(octets, KEY), server)["client_version"] == "TLSv1.3"
+    # the same octets given as text on one side still match
+    assert (
+        handshake(psk_client_context(octets.decode(), KEY), server)["server_version"] == "TLSv1.3"
+    )
+    # different octets do not match, even when they look alike (NFC versus NFD of the same text)
+    nfd = "identité-0123456789".encode()
+    assert "client_version" not in handshake(psk_client_context(nfd, KEY), server)
+    # octets that str cannot carry are refused on both sides, not truncated or replaced
+    for bad in (b"\xff\xfe-not-utf-8-0123456789", b"abc\x00def-0123456789", b"", b"x" * 65536):
+        with pytest.raises(PskIdentityError):
+            psk_client_context(bad, KEY)
+        with pytest.raises(PskIdentityError):
+            psk_server_context({bad: KEY})
+    assert issubclass(PskIdentityError, ValueError)
