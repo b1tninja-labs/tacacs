@@ -73,9 +73,9 @@ async def test_a_server_error_falls_back_to_the_backup_server():
 
 async def test_a_dead_or_silent_server_is_skipped_and_all_failing_is_an_error():
     async def silent(reader, writer):
-        await (
-            reader.read()
-        )  # connects, never answers (sec. 4.4 para 8), ends when the client leaves
+        # connects, never answers (sec. 4.4 para 8), ends when the client leaves
+        await reader.read()
+        writer.close()  # on 3.12 the server's wait_closed() waits for every open connection
 
     quiet = await asyncio.start_server(silent, "127.0.0.1", 0)
     quiet_address = ("127.0.0.1", quiet.sockets[0].getsockname()[1])
